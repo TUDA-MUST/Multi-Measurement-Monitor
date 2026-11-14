@@ -11,6 +11,7 @@ ClientInfo* create_waiting_tab(GtkWidget *notebook) {
     gtk_notebook_append_page(GTK_NOTEBOOK(notebook), box, label);
 
     ClientInfo *info = g_new0(ClientInfo,1);
+    g_mutex_init(&info->autosave_lock);
     info->tab_label = label;
     info->tab_content = box;
     info->notebook = notebook;
@@ -37,12 +38,36 @@ ClientInfo* create_waiting_tab(GtkWidget *notebook) {
 void free_client_info(ClientInfo *info){
     if (!info) return;
 
+    // Stop the worker and connection monitor before freeing client data
+    g_atomic_int_set(&info->destroying, 1);
+    g_atomic_int_set(&info->measurement_active, FALSE);
+    if (info->monitor_id > 0) {
+        g_source_remove(info->monitor_id);
+        info->monitor_id = 0;
+    }
+
     // Close socket if connected
     if (info->conn) {
         GSocket *sock = g_socket_connection_get_socket(info->conn);
         if (sock) g_socket_close(sock, NULL);
+        if (info->measurement_thread) {
+            g_thread_join(info->measurement_thread);
+            info->measurement_thread = NULL;
+        }
         g_object_unref(info->conn);
     }
+    if (info->measurement_thread) {
+        g_thread_join(info->measurement_thread);
+        info->measurement_thread = NULL;
+    }
+    // Remove a pending autosave callback before freeing the client
+    g_mutex_lock(&info->autosave_lock);
+    if (info->autosave_source_id) {
+        g_source_remove(info->autosave_source_id);
+        info->autosave_source_id = 0;
+    }
+    g_mutex_unlock(&info->autosave_lock);
+    g_mutex_clear(&info->autosave_lock);
 
     // Free ClientSettings
     if (info->settings) {
@@ -79,14 +104,6 @@ void free_client_info(ClientInfo *info){
     info->autosave_pages_to_write = 0;
     info->autosave_last_written_row = 0;
 
-    //remove connection statur monitor and syncronize measurement thread
-    info->destroying = 1;
-    if (info->monitor_id > 0) {
-      g_source_remove(info->monitor_id);
-      info->monitor_id = 0;
-    }
-    if (info->measurement_thread) g_thread_join(info->measurement_thread);
-
     // Remove notebook page (destroys all children, including widgets holding PreampData)
     if (info->notebook && info->tab_content) {
         gint page_num = gtk_notebook_page_num(GTK_NOTEBOOK(info->notebook),
@@ -104,4 +121,3 @@ void free_client_info(ClientInfo *info){
     // Free ClientInfo itself
     g_free(info);
 }
-

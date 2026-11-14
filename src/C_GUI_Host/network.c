@@ -198,7 +198,7 @@ void send_settings_to_client(ClientInfo *info) {
 void disconnect_client(ClientInfo *info) {
     if (!info) return;
 
-    info->measurement_active = FALSE;
+    g_atomic_int_set(&info->measurement_active, FALSE);
 
     // Stop future pings
     if (info->monitor_id > 0) {
@@ -210,6 +210,11 @@ void disconnect_client(ClientInfo *info) {
     if (info->conn) {
         GSocket *sock = g_socket_connection_get_socket(info->conn);
         if (sock) g_socket_close(sock, NULL);
+        // Wait for the worker before releasing the connection and allowing export
+        if (info->measurement_thread) {
+            g_thread_join(info->measurement_thread);
+            info->measurement_thread = NULL;
+        }
         g_object_unref(info->conn);
         info->conn = NULL;
     }
@@ -236,8 +241,13 @@ void disconnect_client(ClientInfo *info) {
 // Returns G_SOURCE_REMOVE if disconnected, G_SOURCE_CONTINUE otherwise
 gboolean monitor_client_connection(gpointer user_data) {
     ClientInfo *info = user_data;
-    if (!info || info->destroying) return FALSE;   // stop immediately
+    if (!info || g_atomic_int_get(&info->destroying)) return FALSE;   // stop immediately
 
+    // Disconnect on the GUI thread if the measurement worker reported an error
+    if (g_atomic_int_get(&info->measurement_failed)) {
+        disconnect_client(info);
+        return G_SOURCE_REMOVE;
+    }
     // If client is already disconnected, stop monitoring
     if (!info || !info->conn) {
         disconnect_client(info);
@@ -306,7 +316,7 @@ static ClientVisualState get_client_visual_state(const ClientInfo *info){
         return CLIENT_STATE_DISCONNECTED;
     }
 
-    if (info->measurement_active)
+    if (g_atomic_int_get(&info->measurement_active))
         return CLIENT_STATE_MEASURING;
 
     return CLIENT_STATE_CONNECTED;
@@ -368,6 +378,3 @@ void update_client_visual_state(ClientInfo *info){
         gtk_label_set_markup(GTK_LABEL(info->tab_label), buf);
     }
 }
-
-
-

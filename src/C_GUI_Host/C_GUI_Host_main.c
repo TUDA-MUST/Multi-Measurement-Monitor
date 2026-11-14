@@ -1,5 +1,5 @@
-//gcc -O3 -ftree-vectorize C_GUI_Host_main.c gui.c client.c network.c settings.c -o MultiMeasurementMonitor -DLINUX `pkg-config --cflags --libs gtk+-3.0 json-glib-1.0` -lm
-// gcc -O3 -ftree-vectorize -DDEBUG C_GUI_Host_main.c gui.c client.c network.c settings.c -o ./WinApp/bin/MultiMeasurementMonitor.exe -D_WIN32 -lws2_32 -liphlpapi -ldbghelp $(pkg-config --cflags --libs gtk+-3.0 json-glib-1.0)
+//gcc -O3 -ftree-vectorize C_GUI_Host_main.c gui.c client.c network.c settings.c -o MultiMeasurementMonitor -DLINUX `pkg-config --cflags --libs gtk+-3.0 json-glib-1.0 hdf5` -lm
+// gcc -O3 -ftree-vectorize -DDEBUG C_GUI_Host_main.c gui.c client.c network.c settings.c -o ./WinApp/bin/MultiMeasurementMonitor.exe -D_WIN32 -lws2_32 -liphlpapi -ldbghelp $(pkg-config --cflags --libs gtk+-3.0 json-glib-1.0 hdf5)
 
 #ifdef _WIN32
     #define _WINSOCK_DEPRECATED_NO_WARNINGS
@@ -574,4 +574,3 @@ int main(int argc, char **argv){
 
     return 0;
 }
-

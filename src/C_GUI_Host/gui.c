@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+#include <hdf5.h>
 
 
 GQueue *waiting_tabs = NULL;
@@ -213,6 +214,12 @@ void build_client_ui(ClientInfo *info, GtkWidget *win)
   g_signal_connect(export_btn, "clicked", G_CALLBACK(on_export_csv_clicked), info);
   g_object_set_data(G_OBJECT(info->tab_content), "export_btn", export_btn);
 
+  GtkWidget *export_hdf5_btn = gtk_button_new_with_label("Export to HDF5");
+  gtk_widget_set_sensitive(export_hdf5_btn, FALSE);
+  gtk_box_pack_start(GTK_BOX(right_box), export_hdf5_btn, FALSE, FALSE, 5);
+  g_signal_connect(export_hdf5_btn, "clicked", G_CALLBACK(on_export_hdf5_clicked), info);
+  g_object_set_data(G_OBJECT(info->tab_content), "export_hdf5_btn", export_hdf5_btn);
+
 
   //connection status label
   GtkWidget *status_label = gtk_label_new("DISCONNECTED");
@@ -320,7 +327,7 @@ void assign_client_to_waiting_tab(GSocketConnection *conn, GuiConfig *client_con
 
     if (!info) return;
 
-    info -> destroying = 0;
+    g_atomic_int_set(&info->destroying, 0);
 
     if (info->close_button) {
         gtk_widget_destroy(info->close_button);
@@ -519,6 +526,8 @@ static void on_send_btn_clicked(GtkButton *button, gpointer user_data) {
     // Activate CSV export button
     GtkWidget *export_btn = g_object_get_data(G_OBJECT(info->tab_content), "export_btn");
     if (export_btn) gtk_widget_set_sensitive(export_btn, TRUE);
+    GtkWidget *export_hdf5_btn = g_object_get_data(G_OBJECT(info->tab_content), "export_hdf5_btn");
+    if (export_hdf5_btn) gtk_widget_set_sensitive(export_hdf5_btn, TRUE);
     
     /* ---- Allocate Measurement Buffer ---- */
     //uint32_t sample_rate = get_sample_rate(info->settings);
@@ -538,7 +547,8 @@ static void on_send_btn_clicked(GtkButton *button, gpointer user_data) {
     info->write_index = 0;
     info->allocated_client_times = 2;
     info->client_time_sync = g_malloc0((info-> allocated_client_times) * sizeof(ClientTime));
-    info->measurement_active = TRUE;
+    g_atomic_int_set(&info->measurement_failed, FALSE);
+    g_atomic_int_set(&info->measurement_active, TRUE);
 
     if (!info || !info->settings || !info->settings->gui_handle) {
         info->autosave_filepath = g_strdup("tempfile-unknown.csv");
@@ -568,7 +578,7 @@ static void on_stop_btn_clicked(GtkButton *button, gpointer user_data) {
     ClientInfo *info = (ClientInfo *)user_data;
     if (!info || !info->conn) return;
 
-    info->measurement_active = FALSE;
+    g_atomic_int_set(&info->measurement_active, FALSE);
     // Remove the GSource polling
     if (info->measurement_thread) {
         g_thread_join(info->measurement_thread);
@@ -700,11 +710,14 @@ static gboolean autosave_idle_cb(gpointer user_data) {
     ClientInfo *client = (ClientInfo *)user_data;
     if (!client) return G_SOURCE_REMOVE;
 
+    g_mutex_lock(&client->autosave_lock);
+    client->autosave_source_id = 0;
+    g_mutex_unlock(&client->autosave_lock);
     size_t pages = client->autosave_pages_to_write;
 
     // We only write fully safe pages → omit newest page
     if (pages == 0) {
-        client->autosave_pending = FALSE;
+        g_atomic_int_set(&client->autosave_pending, FALSE);
         return G_SOURCE_REMOVE;
     }
 
@@ -718,7 +731,7 @@ static gboolean autosave_idle_cb(gpointer user_data) {
 
     // Nothing new to write?
     if (rows_total <= client->autosave_last_written_row) {
-        client->autosave_pending = FALSE;
+        g_atomic_int_set(&client->autosave_pending, FALSE);
         return G_SOURCE_REMOVE;
     }
 
@@ -728,7 +741,7 @@ static gboolean autosave_idle_cb(gpointer user_data) {
         fp = fopen(client->autosave_filepath, "w");
         if (!fp) {
             g_warning("Autosave: failed to open file.");
-            client->autosave_pending = FALSE;
+            g_atomic_int_set(&client->autosave_pending, FALSE);
             return G_SOURCE_REMOVE;
         }
 
@@ -744,7 +757,7 @@ static gboolean autosave_idle_cb(gpointer user_data) {
         fp = fopen(client->autosave_filepath, "a");
         if (!fp) {
             g_warning("Autosave: failed to open file (append).");
-            client->autosave_pending = FALSE;
+            g_atomic_int_set(&client->autosave_pending, FALSE);
             return G_SOURCE_REMOVE;
         }
     }
@@ -763,7 +776,7 @@ static gboolean autosave_idle_cb(gpointer user_data) {
 
     fclose(fp);
 
-    client->autosave_pending = FALSE;
+    g_atomic_int_set(&client->autosave_pending, FALSE);
     return G_SOURCE_REMOVE;
 }
 
@@ -793,18 +806,186 @@ static int compare(const void *a, const void *b) {
 
 
 
-//---------------EXPORT MEASUREMENT TO CSV WITH GLOBAL UTC TIME--------------------
-static void on_export_csv_clicked(GtkButton *button, gpointer user_data) {
+
+
+
+
+
+
+//---------------CREATE AND WRITE AN HDF5 DATASET--------------------
+static gboolean write_hdf5_dataset(hid_t file, const char *name, hid_t file_type, hid_t memory_type, int rank, const hsize_t *dims, const void *data) {
+    hid_t space = H5Screate_simple(rank, dims, NULL);
+    if (space < 0) return FALSE;
+    hid_t dataset = H5Dcreate2(file, name, file_type, space, H5P_DEFAULT,
+                               H5P_DEFAULT, H5P_DEFAULT);
+    gboolean ok = dataset >= 0;
+    if (ok && H5Dwrite(dataset, memory_type, H5S_ALL, H5S_ALL, H5P_DEFAULT, data) < 0)
+        ok = FALSE;
+    if (dataset >= 0 && H5Dclose(dataset) < 0) ok = FALSE;
+    if (H5Sclose(space) < 0) ok = FALSE;
+    return ok;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+//---------------EXPORT MEASUREMENT TO HDF5 WITH GLOBAL UTC TIME--------------------
+// sent_utc and received_utc store [Unix seconds, nanoseconds]
+// global_time_utc stores fitted Unix seconds; time_fit stores [slope, offset, reference UTC]
+static gboolean export_hdf5(const char *filename, ClientInfo *client, const char *label, const char *timestamp, double a, double b, double t0_sec) {
+    const uint32_t channels = *client->settings->float_number;
+    const hsize_t rows = client->write_index;
+    const hsize_t times = client->time_write_index;
+    const hsize_t block_size = 1024;
+    hsize_t matrix_dims[] = {rows, channels};
+    hsize_t sync_dims[] = {times, 2};
+    hsize_t channel_dims[] = {channels};
+    hsize_t fit_dims[] = {3};
+    hsize_t scalar_dims[] = {1};
+    double fit[] = {a, b, t0_sec};
+    hid_t file = -1, matrix_space = -1, matrix = -1, global_space = -1;
+    hid_t global = -1, string_type = -1, sync_group = -1;
+    gboolean ok = FALSE;
+    float *measurements = g_new(float, block_size * channels);
+    double *global_times = g_new(double, block_size);
+    int64_t *sent = g_new(int64_t, times * 2);
+    int64_t *received = g_new(int64_t, times * 2);
+    float *local = g_new(float, times);
+
+    // Prepare separate sent, received and local time sync datasets
+    for (hsize_t i = 0; i < times; i++) {
+        ClientTime *ct = &client->client_time_sync[i];
+        sent[2 * i] = ct->sent.tv_sec;
+        sent[2 * i + 1] = ct->sent.tv_nsec;
+        received[2 * i] = ct->received.tv_sec;
+        received[2 * i + 1] = ct->received.tv_nsec;
+        local[i] = ct->local_time;
+    }
+
+    file = H5Fcreate(filename, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+    if (file < 0) goto cleanup;
+    sync_group = H5Gcreate2(file, "time_sync", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    if (sync_group < 0) goto cleanup;
+    if (!write_hdf5_dataset(sync_group, "sent_utc", H5T_STD_I64LE, H5T_NATIVE_INT64, 2, sync_dims, sent) ||
+        !write_hdf5_dataset(sync_group, "received_utc", H5T_STD_I64LE, H5T_NATIVE_INT64, 2, sync_dims, received) ||
+        !write_hdf5_dataset(sync_group, "local_time", H5T_IEEE_F32LE, H5T_NATIVE_FLOAT, 1, &times, local) ||
+        !write_hdf5_dataset(file, "time_fit", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, 1, fit_dims, fit))
+        goto cleanup;
+    // Save channel names and export information as UTF-8 strings
+    string_type = H5Tcopy(H5T_C_S1);
+    if (string_type < 0 || H5Tset_size(string_type, H5T_VARIABLE) < 0 ||
+        H5Tset_cset(string_type, H5T_CSET_UTF8) < 0 ||
+        !write_hdf5_dataset(file, "channel_names", string_type, string_type, 1,
+                            channel_dims, client->settings->channel_names) ||
+        !write_hdf5_dataset(file, "client_name", string_type, string_type, 1,
+                            scalar_dims, &label) ||
+        !write_hdf5_dataset(file, "export_time_utc", string_type, string_type, 1,
+                            scalar_dims, &timestamp))
+        goto cleanup;
+
+    matrix_space = H5Screate_simple(2, matrix_dims, NULL);
+    global_space = H5Screate_simple(1, &rows, NULL);
+    if (matrix_space < 0 || global_space < 0) goto cleanup;
+    matrix = H5Dcreate2(file, "measurements", H5T_IEEE_F32LE, matrix_space,
+                        H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    global = H5Dcreate2(file, "global_time_utc", H5T_IEEE_F64LE, global_space,
+                        H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    if (matrix < 0 || global < 0) goto cleanup;
+
+    // Read the paged measurement buffer in blocks instead of copying it all at once
+    for (hsize_t start = 0; start < rows; start += block_size) {
+        hsize_t count = MIN(block_size, rows - start);
+        hsize_t offset[] = {start, 0}, count2[] = {count, channels};
+        for (hsize_t i = 0; i < count; i++) {
+            for (uint32_t j = 0; j < channels; j++)
+                measurements[i * channels + j] = get_measurement(client, start + i, j);
+            // Use the last channel as local time and apply the same fit as CSV
+            double local_time = measurements[i * channels + channels - 1];
+            global_times[i] = (local_time - client->client_time_sync[0].local_time - b) / a + t0_sec;
+        }
+        // Select the matching block in each HDF5 dataset
+        hid_t mem_matrix = H5Screate_simple(2, count2, NULL);
+        hid_t mem_global = H5Screate_simple(1, &count, NULL);
+        gboolean block_ok = mem_matrix >= 0 && mem_global >= 0 &&
+            H5Sselect_hyperslab(matrix_space, H5S_SELECT_SET, offset, NULL, count2, NULL) >= 0 &&
+            H5Sselect_hyperslab(global_space, H5S_SELECT_SET, &start, NULL, &count, NULL) >= 0 &&
+            H5Dwrite(matrix, H5T_NATIVE_FLOAT, mem_matrix, matrix_space, H5P_DEFAULT, measurements) >= 0 &&
+            H5Dwrite(global, H5T_NATIVE_DOUBLE, mem_global, global_space, H5P_DEFAULT, global_times) >= 0;
+        if (mem_matrix >= 0 && H5Sclose(mem_matrix) < 0) block_ok = FALSE;
+        if (mem_global >= 0 && H5Sclose(mem_global) < 0) block_ok = FALSE;
+        if (!block_ok) goto cleanup;
+    }
+    ok = TRUE;
+
+cleanup:
+    // Close all created HDF5 objects and free temporary buffers, also on failure
+    if (global >= 0 && H5Dclose(global) < 0) ok = FALSE;
+    if (matrix >= 0 && H5Dclose(matrix) < 0) ok = FALSE;
+    if (global_space >= 0 && H5Sclose(global_space) < 0) ok = FALSE;
+    if (matrix_space >= 0 && H5Sclose(matrix_space) < 0) ok = FALSE;
+    if (string_type >= 0 && H5Tclose(string_type) < 0) ok = FALSE;
+    if (sync_group >= 0 && H5Gclose(sync_group) < 0) ok = FALSE;
+    if (file >= 0 && H5Fclose(file) < 0) ok = FALSE;
+    g_free(local);
+    g_free(received);
+    g_free(sent);
+    g_free(global_times);
+    g_free(measurements);
+    return ok;
+}
+
+
+
+
+
+
+
+
+
+
+static void show_export_error(GtkButton *button, const char *message) {
+    g_warning("%s", message);
+    GtkWidget *dialog = gtk_message_dialog_new(
+        GTK_WINDOW(gtk_widget_get_toplevel(GTK_WIDGET(button))),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "%s", message);
+    gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+}
+
+
+
+
+
+
+
+
+// Both formats use the same time synchronization fit.
+static void export_measurement(GtkButton *button, gpointer user_data, gboolean hdf5) {
     ClientInfo *client = (ClientInfo *)user_data;
 
     if(client->conn){
-        g_warning("Client still connected try again to export data after disconnect is complete.\n");
+        show_export_error(button, "Wait until the client has disconnected before exporting.");
         return;
     }
 
 
     if (!client->measurement_data || client->write_index == 0) {
-        g_print("No measurement data available.\n");
+        show_export_error(button, "No measurement data available.");
+        return;
+    }
+    if (!client->settings || !client->settings->float_number ||
+        *client->settings->float_number == 0 || !client->client_time_sync ||
+        client->time_write_index < 2 || client->time_write_index > G_MAXINT) {
+        show_export_error(button, "At least two time synchronization points are required for export.");
         return;
     }
 
@@ -824,7 +1005,7 @@ static void on_export_csv_clicked(GtkButton *button, gpointer user_data) {
 
     /* Combine: "Label_YYYY-MM-DD_HH-MM-SS_UTC.csv" */
     char raw_name[256];
-    snprintf(raw_name, sizeof(raw_name), "%s_%s.csv", label_text, timestamp);
+    snprintf(raw_name, sizeof(raw_name), "%s_%s.%s", label_text, timestamp, hdf5 ? "h5" : "csv");
 
     /* Make filename safe: replace spaces and illegal filesystem chars */
     for (char *p = raw_name; *p; p++) {
@@ -837,7 +1018,7 @@ static void on_export_csv_clicked(GtkButton *button, gpointer user_data) {
     }
 
     GtkWidget *dialog = gtk_file_chooser_dialog_new(
-        "Save CSV",
+        hdf5 ? "Save HDF5" : "Save CSV",
         GTK_WINDOW(gtk_widget_get_toplevel(GTK_WIDGET(button))),
         GTK_FILE_CHOOSER_ACTION_SAVE,
         "_Cancel", GTK_RESPONSE_CANCEL,
@@ -855,19 +1036,14 @@ static void on_export_csv_clicked(GtkButton *button, gpointer user_data) {
 
     char *filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
 
-    FILE *fp = fopen(filename, "w");
-    if (!fp) {
-        g_printerr("Failed to open file %s\n", filename);
-        g_free(filename);
-        gtk_widget_destroy(dialog);
+    gtk_widget_destroy(dialog);
+    if (!filename) {
+        show_export_error(button, "No export filename was selected.");
         return;
     }
-
-    /* ------------------------------------------------------------
-     *   HEADER LINE WITH TAB NAME AND UTC EXPORT TIME
-     * ------------------------------------------------------------ */
-
-    fprintf(fp, "%s - %s\n", label_text, timestamp);
+    FILE *fp = NULL;
+    gboolean success = FALSE;
+    const char *failure_reason = NULL;
 
     /* ============================================================
      *     BUILD LINEAR FIT BETWEEN (midTime) AND (localTime)
@@ -878,8 +1054,8 @@ static void on_export_csv_clicked(GtkButton *button, gpointer user_data) {
      * ============================================================ */
 
     int N = client->time_write_index;
-    double *t_mid = malloc(N * sizeof(double));
-    double *lt    = malloc(N * sizeof(double));
+    double *t_mid = g_new(double, N);
+    double *lt    = g_new(double, N);
 
     if (N >= 2) {
         struct timespec t0 = client->client_time_sync[0].sent;
@@ -959,8 +1135,8 @@ static void on_export_csv_clicked(GtkButton *button, gpointer user_data) {
 
         printf("Inliers after IQR filtering (between %.2f µs - %.2f µs): %d / %d\n", lower_bound, upper_bound, M, N);
         */
-        double *residual = malloc(N * sizeof(double));
-        double *residual_sorted = malloc(N * sizeof(double));
+        double *residual = g_new(double, N);
+        double *residual_sorted = g_new(double, N);
 
         for (int i = 0; i < N; i++) {
             double predicted = a1 * t_mid[i] + b1;
@@ -981,7 +1157,7 @@ static void on_export_csv_clicked(GtkButton *button, gpointer user_data) {
         double upper_bound = Q3 + 1.5 * IQR;
 
         // Identify inliers using ORIGINAL residuals
-        int *inlier = calloc(N, sizeof(int));
+        int *inlier = g_new0(int, N);
         int M = 0;
 
         for (int i = 0; i < N; i++) {
@@ -1084,7 +1260,7 @@ static void on_export_csv_clicked(GtkButton *button, gpointer user_data) {
                 mean_lt_inliers += lt[i];
             }
         }
-        mean_lt_inliers /= M;
+        if (M > 0) mean_lt_inliers /= M;
 
         double SS_res_in = 0.0;
         double SS_tot_in = 0.0;
@@ -1110,6 +1286,17 @@ static void on_export_csv_clicked(GtkButton *button, gpointer user_data) {
         free(residual);
         free(residual_sorted);
         // Use a2 and b2 from here on 
+        if (!isfinite(a2) || !isfinite(b2) || fabs(a2) <= 1e-12) {
+            failure_reason = "Time synchronization could not be fitted; export was not written.";
+            goto export_done;
+        }
+        if (hdf5) {
+            success = export_hdf5(filename, client, label_text, timestamp, a2, b2, t0_sec);
+            goto export_done;
+        }
+        fp = fopen(filename, "w");
+        if (!fp) goto export_done;
+        fprintf(fp, "%s - %s\n", label_text, timestamp);
 
 
         /*
@@ -1247,70 +1434,67 @@ static void on_export_csv_clicked(GtkButton *button, gpointer user_data) {
 
             fprintf(fp, ";%s.%06d\n", buf, usec);
         }
-         /*
-        for (uint64_t i = 0; i < client->write_index; i++) {
-
-            double local_time = client->measurement_data[i * (*client->settings->float_number) +
-                                                         ((*client->settings->float_number) - 1)];
-
-            // convert microseconds → seconds if needed:
-            // local_time /= 1e6;
-
-            for (int j = 0; j < (*client->settings->float_number); j++) {
-                fprintf(fp, "%.6f", client->measurement_data[
-                        i * (*client->settings->float_number) + j]);
-                if (j < (*client->settings->float_number) - 1) fprintf(fp, ";");
-            }
-
-            // ---- compute global timestamp ---- 
-            double lt_shift   = local_time - client->client_time_sync[0].local_time;
-            double t_mid_est  = (lt_shift - b2) / a2;
-            double utc_sec    = t_mid_est + t0_sec;
-                    
-            time_t sec = (time_t)utc_sec;
-            double fractional = utc_sec - sec;            // fractional part in seconds
-            int usec = (int)(fractional * 1000000.0);     // convert to microseconds 0–999999
-                    
-            struct tm tm_utc;
-            
-            #ifdef _WIN32
-                gmtime_s(&tm_utc, &sec);
-            #else
-                gmtime_r(&sec, &tm_utc);
-            #endif        
-            char buf[64];
-            strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_utc);
-                    
-            // Print with .ffffff precision (microseconds) 
-            fprintf(fp, ";%s.%06d\n", buf, usec);
-        }
-        */
     }
 
+    if (fp) {
+        success = !ferror(fp);
+        if (fclose(fp) != 0) success = FALSE;
+        fp = NULL;
+    }
+
+export_done:
     free(t_mid);
     free(lt);
 
-    fclose(fp);
-    g_print("Data exported to %s\n", filename);
+    if (!success) {
+        char *message = failure_reason ? g_strdup(failure_reason) :
+            g_strdup_printf("Failed to export data to %s.", filename);
+        show_export_error(button, message);
+        g_free(message);
+    } else {
+        g_print("Data exported to %s\n", filename);
+    }
     g_free(filename);
-    gtk_widget_destroy(dialog);
 
 
     /* ===== CLEAN UP AUTOSAVE FILE ===== */
-    if (client->autosave_filepath && client->autosave_initialized) {
+    // Cancel a pending autosave before removing the temporary file
+    if (success) {
+        g_mutex_lock(&client->autosave_lock);
+        if (client->autosave_source_id) {
+            g_source_remove(client->autosave_source_id);
+            client->autosave_source_id = 0;
+            g_atomic_int_set(&client->autosave_pending, FALSE);
+        }
+        g_mutex_unlock(&client->autosave_lock);
+    }
+    if (success && client->autosave_filepath && client->autosave_initialized) {
         if (remove(client->autosave_filepath) == 0) {
             g_message("Autosave file removed: %s", client->autosave_filepath);
+            client->autosave_initialized = FALSE;
+            client->autosave_last_written_row = 0;
+            client->autosave_pages_to_write = 0;
         } else {
             g_warning("Failed to remove autosave file: %s", client->autosave_filepath);
         }
-
-        /* Reset autosave state */
-        client->autosave_initialized = FALSE;
-        client->autosave_last_written_row = 0;
-        client->autosave_pages_to_write = 0;
     }
 }
 
+
+
+
+
+
+
+
+
+static void on_export_csv_clicked(GtkButton *button, gpointer user_data) {
+    export_measurement(button, user_data, FALSE);
+}
+
+static void on_export_hdf5_clicked(GtkButton *button, gpointer user_data) {
+    export_measurement(button, user_data, TRUE);
+}
 
 
 
@@ -1699,7 +1883,7 @@ static gpointer measurement_thread_func(gpointer user_data) {
     size_t last_saved_pages = 0;
     time_t last_autosave = 0;
 
-    while (info->measurement_active && !info->destroying) {
+    while (g_atomic_int_get(&info->measurement_active) && !g_atomic_int_get(&info->destroying)) {
         time_t now = time(NULL);
 
         // --- 1. Send TIMESTAMP_PACKAGE every ~5s ---
@@ -1744,7 +1928,8 @@ static gpointer measurement_thread_func(gpointer user_data) {
                     if (err) g_error_free(err);
                     free(buffer);
                     free(ts_pkg.package);
-                    disconnect_client(info); // Disconnect client safely
+                    // The connection monitor disconnects on the GTK thread.
+                    g_atomic_int_set(&info->measurement_failed, TRUE);
                     return G_SOURCE_REMOVE;
                 }
             
@@ -1772,7 +1957,7 @@ static gpointer measurement_thread_func(gpointer user_data) {
             //printf("Will be saving %ld rows of size %ld.\n", n_rows, row_size);
             if (info->write_index + n_rows > info->allocated_samples) {
                 g_warning("Measurement buffer full. Stopping measurement.");
-                info->measurement_active = FALSE;
+                g_atomic_int_set(&info->measurement_active, FALSE);
 
                 GtkWidget *stop_btn = g_object_get_data(G_OBJECT(info->tab_content), "stop_btn");
                 if (stop_btn)
@@ -1808,7 +1993,7 @@ static gpointer measurement_thread_func(gpointer user_data) {
                 if (page_index >= info->allocated_pages) {
                     if (page_index >= MAX_NUM_MESUREMENT_PAGES) {
                         g_warning("Reached MAX_NUM_MESUREMENT_PAGES, stopping measurement.");
-                        info->measurement_active = FALSE;
+                        g_atomic_int_set(&info->measurement_active, FALSE);
 
                         GtkWidget *stop_btn = g_object_get_data(G_OBJECT(info->tab_content), "stop_btn");
                         if (stop_btn)
@@ -1839,7 +2024,7 @@ static gpointer measurement_thread_func(gpointer user_data) {
                     if (page_index >= info->allocated_pages) {
                         if (page_index >= MAX_NUM_MESUREMENT_PAGES) {
                             g_warning("Reached MAX_NUM_MESUREMENT_PAGES while splitting row, stopping measurement.");
-                            info->measurement_active = FALSE;
+                            g_atomic_int_set(&info->measurement_active, FALSE);
 
                             GtkWidget *stop_btn = g_object_get_data(G_OBJECT(info->tab_content), "stop_btn");
                             if (stop_btn)
@@ -1931,11 +2116,14 @@ static gpointer measurement_thread_func(gpointer user_data) {
 
             last_autosave = now_tempsave;
 
-            if (!info->autosave_pending) {
+            if (!g_atomic_int_get(&info->autosave_pending)) {
                 info->autosave_pages_to_write = full_pages;
-                info->autosave_pending = TRUE;
+                g_atomic_int_set(&info->autosave_pending, TRUE);
 
-                g_idle_add_full(G_PRIORITY_LOW, autosave_idle_cb, info, NULL);
+                // Protect the source ID until the idle callback can clear it
+                g_mutex_lock(&info->autosave_lock);
+                info->autosave_source_id = g_idle_add_full(G_PRIORITY_LOW, autosave_idle_cb, info, NULL);
+                g_mutex_unlock(&info->autosave_lock);
 
                 last_saved_pages = full_pages;
             }
@@ -2055,4 +2243,3 @@ void on_add_client_clicked(GtkButton *btn, gpointer user_data) {
     gtk_widget_show_all(notebook);
 }
 */
-

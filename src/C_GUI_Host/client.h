@@ -34,7 +34,7 @@ typedef struct _ClientInfo{
     GtkWidget *status_label;
     GuiConfig *settings;
     guint monitor_id;
-    char destroying;
+    gint destroying;
 
     /* ---- Measurement Buffer Fields ---- */
     uint64_t duration_seconds;
@@ -46,12 +46,15 @@ typedef struct _ClientInfo{
     uint64_t allocated_samples;     // Allocated number of rows
     uint64_t write_index;           // Current row index
     gboolean measurement_active;    // TRUE after Start, FALSE after stop/end
+    gint measurement_failed;        // worker reports a send failure to the connection monitor
     GThread *measurement_thread;    // background thread for measurement
 
     //------------- Temp-Save data ---------------------//
     uint64_t autosave_last_written_row;
     gboolean autosave_initialized;
     gboolean autosave_pending;
+    GMutex autosave_lock;           // protects autosave_source_id
+    guint autosave_source_id;       // pending idle callback, or 0
     size_t autosave_pages_to_write;
     char *autosave_filepath;
 } ClientInfo;
@@ -63,4 +66,3 @@ ClientInfo* create_waiting_tab(GtkWidget *notebook);        //creates waiting ta
 void free_client_info(ClientInfo *info);                    //cleanly frees ClientInfo
 
 #endif // CLIENT_H
-
