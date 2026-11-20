@@ -69,32 +69,6 @@ This output also confirms whether MMM detected the correct IP address within the
 
 ---
 
-## 🖥️ Main Interface Overview
-
-The **Main Tab** allows you to:
-
-- Start / stop all connected clients
-- Set the `GlobalDuration` of measurements  
-  > MMM preallocates all samples for this time window  
-  > `Max samples = GlobalDuration × client sample rate`
-
-![Main Tab](doc/Main_tab.png)
-
----
-
-### Client Tabs & Status Colors
-
-Each connected client is assigned its own tab. The tab color indicates its status:
-
-- 🟢 **GREEN**: client connected and ready
-- 🔵 **BLUE**: measurement ongoing
-- 🔴 **RED**: client disconnected, no data collected
-- 🟠 **ORANGE**: client disconnected, measurement finished, data available
-
-
-
----
-
 ## 🧪 Performing a Measurement
 
 Once connected, each client tab contains:
@@ -107,7 +81,7 @@ Available actions:
 - Individual **Start / Stop**
 - **Load JSON Settings**
 - Use default or modified settings
-- **Export measurement data** as `.csv`
+- **Export measurement data** as `.csv` or `.hdf5`
 - **Select plotted Channels** in live monitor
 - **Autoscaling enabled** scales live monitor to bigger values
 - **Fast drawing routine** reduces drawing calculations for weaker PCs
@@ -118,6 +92,11 @@ Available actions:
 **Data expectations:**
 - Measurement values: `float`
 - Timestamps: microseconds (`float`)
+
+### Measurement Storage and Recovery
+
+- Measurement data is allocated in 512 KiB chunks, up to 12,000,000 chunks (6.29 TB / 5.72 TiB of measurement data). MMM stops the measurement when this configured page limit is reached; the host may run out of memory before reaching this theoretical limit and stop earlier.
+- Filled chunks are also appended to a temporary autosave file. This helps preserve data if MMM or a client crashes. The autosave data does not contain compensated global timestamps, and the temporary file is deleted after a successful export.
 
 
 ---
@@ -141,9 +120,13 @@ Client-side interaction is largely handled by the provided Arduino library:
    - Stop measuring on `STOP` packages
 6. Reset the connection after measurement completion
 
+After a client connects and sends its handshake, MMM automatically creates a client tab and builds its settings interface from the handshake configuration.
+
 A full basic example is provided under [/clients/basic_complete_example/basic_complete_example.ino](https://github.com/TUDA-MUST/Multi-Measurement-Monitor/blob/main/clients/basic_complete_example/basic_complete_example.ino), while more complex internally used clients are found under [`/clients/`](https://github.com/TUDA-MUST/Multi-Measurement-Monitor/tree/main/clients) in general.
 
 The lib, as well as the exampleclients are both written in the Arduino IDE for an ESP32-S3 using 2.4GHz WiFi to connect to a Hotspot running the MMM.
+
+A software-only test client is also available at [`/clients/dummy_client/`](https://github.com/TUDA-MUST/Multi-Measurement-Monitor/tree/main/clients/dummy_client). By default, it connects to MMM on the same machine via localhost (`127.0.0.1`); use `--host` to connect to MMM on another machine. It generates sample signals and can be used to try measurements and CSV or HDF5 exports without a microcontroller.
 
 ---
 
@@ -204,38 +187,54 @@ Each setting is one of two types:
 - `char[256]`
 - `float`
 
-⚠️ **Mandatory setting:**  
-A numerical setting with the microcontroller handle  
-`sample_rate_hz` is required to allocate buffers and start measuring.
-
 ---
 
-## 📤 CSV Export Format
+## 📤 Measurement Export
 
-Exported `.csv` files follow a fixed structure:
+MMM can export measurements as `.csv` or `.hdf5`. 
 
-1. Client name and timestamp of export 
-2. Timestamp synchronization-echo log  
-3. Header row:
-   - `CHAN1 … CHANX`
-   - `LOCAL_TIME`
-   - `GLOBAL_TIME`
-4. Measurement data until EOF  
+### CSV structure 
+
+1. The client name and export timestamp
+2. The sent timestamp synchronization records
+3. The received timestamp synchronization records
+4. The client-local times of the echoes
+5. The CSV header, prefixed with `###`, followed by the configured channel names and `GLOBAL_TIME_UTC`. The last measurement value is always the mandatory client-local (microcontroller) timestamp in microseconds; its column name is configurable (shown as `Time_us` in the example). This marker identifies the start of the actual CSV table.
+6. Measurement data until EOF
+
+The synchronization metadata occupies lines 2–4, so the CSV header is always on line 5 and measurement data starts on line 6.
 
 ### Example
 ```
-ESP_black - 2025-12-10 17:10:34 UTC
+Example_All_Settings_Client - 2026-03-30_11-36-51_UTC
 
-Sent Timesync request at 2025-12-10 16:50:42.046 UTC, received echo at 2025-12-10 16:50:42.071 UTC, local time 21855958,0
+Sent timestamps at: 2026-03-30 11:36:39.395;2026-03-30 11:36:44.001;2026-03-30 11:36:49.002
 
-Sent Timesync request at 2025-12-10 16:50:47.042 UTC, received echo at 2025-12-10 16:50:47.066 UTC, local time 26850960,0
+Received timestamps at: 2026-03-30 11:36:39.689;2026-03-30 11:36:44.027;2026-03-30 11:36:49.029
 
-CHAN1;LOCAL_TIME;GLOBAL_TIME
+Local times of echo: 15198232.0;19537232.0;24537232.0
 
-150,695969;17264514,000000;2025-12-10 16:50:37.468385
+### Voltage_V;Current_mA;Temperature_degC;Time_us;GLOBAL_TIME_UTC
 
-153,113556;17265606,000000;2025-12-10 16:50:37.469477
+0.000000;0.000000;25.000000;15199079.000000;2026-03-30 11:36:39.568031
+
+0.002083;0.026180;25.000000;15199124.000000;2026-03-30 11:36:39.568076
+
 ```
+
+The CSV export terminal report also includes the R² value for the global-time fit.
+
+### HDF5 structure
+
+The HDF5 file stores measurement and synchronization data in named datasets:
+
+- `/measurements` – 2D array of `float32` values with shape `[samples, channels]`. Each row contains the channel values followed by the client-local timestamp in microseconds.
+- `/global_time_utc` – 1D `float64` array with one fitted UTC Unix timestamp in seconds per sample.
+- `/channel_names` – 1D array of UTF-8 channel names corresponding to the columns in `/measurements`.
+- `/client_name` and `/export_time_utc` – single-value UTF-8 datasets identifying the client and export time.
+- `/time_fit` – 1D `float64` array containing the global-time fit parameters: slope, offset, and reference UTC time.
+- `/time_sync/sent_utc` and `/time_sync/received_utc` – 2D `int64` arrays with shape `[echoes, 2]`, storing each timestamp as Unix seconds and nanoseconds.
+- `/time_sync/local_time` – 1D `float32` array containing the client-local timestamp in microseconds for each synchronization echo.
 
 
 ---
@@ -319,7 +318,7 @@ DATA_PACKAGE (3)
   - N must match the float_number specified in the handshake
 
 - MMM behavior:
-  Samples are written into a preallocated measurement buffer.
+  Samples are written into dynamically allocated measurement-buffer chunks and appended to the temporary autosave file as chunks are filled.
 
 ---
 
@@ -379,16 +378,6 @@ Before starting the application create a WiFi hotspot to which the clients can c
 
 After starting the application on Windows a terminal will open in addtion to the main window. There warnings errors and other system messages will be printed. On linux those will only be available if the application is started through a terminal. There you will e.g. see if the application found the IP adress of your device in your hotspot.
 
-The main tab provides the options to start/ stop all Clients currently connected to the monitor. It furthers enables the user to set the GlobalDuration of Measurements, as the application preallocates all samples for that time window (max. recorded #samples = GlobalDuration * sample rate of client).
-
-![Chain](/src/Main_tab.png)
-
-Upon connecting a client will be assigned a new tab with the settings configured to its specifications. The name of the tab is colour coded to:
-- GREEN: client connected and ready
-- BLUE: measurement ongoing
-- RED: client disconnected, no data collected
-- ORANGE: client disconnected, measurement finished data available
-
 The MMM expects all measurement data it is send to be of datatype "float" and timestamps from clients to be in microsenconds of datatype "float".
 
 ---
@@ -397,7 +386,7 @@ The MMM expects all measurement data it is send to be of datatype "float" and ti
 
 After connecting a client will have a tab set up with its settings on the left panel a live monitor in the middle and the standard actions on the right.
 
-Those are individual start/ stop buttons as well as a load json button to load a settings file for the client. Other options are using the default settings values reported upon connection or altering settings in the client tab. The last button exports a recorded measurement into a .csv file for later use.
+Those are individual start/ stop buttons as well as a load json button to load a settings file for the client. Other options are using the default settings values reported upon connection or altering settings in the client tab. Recorded measurements can be exported as CSV or HDF5.
 
 ![Chain](/src/sync_client.png)
 
@@ -457,26 +446,24 @@ Settings can be of datatype:
 - "char[256]"
 - "float"
 
-The MMM always needs a numerical setting with the microcontroller handle "sample_rate_hz" in order to allocate a measurement buffer and start measuring.
-
-
 ### CSV-Export
 
 Measurement data can be exported as a .csv file. Those files are built in a set pattern:
 
 1. The first line contains the name of the client and the time the .csv file was written.
-2. The following lines contain all timestamp echos for synchronisation.
-3. Header line for CHAN1 to CHANX (depending on how many channels the client has), as well as the LOCAL_TIME (timestamps from client) and GLOBAL_TIME (fitted time based on syncing echos).
+2. The following lines contain the sent and received timestamp synchronization records, followed by the client-local times of the echoes.
+3. Header line for the configured measurement channel names, including the client-local timestamp in the last measurement column, and GLOBAL_TIME_UTC. The timestamp column name is configured by the client (shown as Time_us in the example).
 4. Actual measurement data until end of file.
 
 E.g:
 
-ESP_black - 2025-12-10 17:10:34 UTC
-Sent Timesync request at 2025-12-10 16:50:42.046 UTC, received echo at 2025-12-10 16:50:42.071 UTC, local time 21855958,0
-Sent Timesync request at 2025-12-10 16:50:47.042 UTC, received echo at 2025-12-10 16:50:47.066 UTC, local time 26850960,0
-CHAN1;LOCAL_TIME;GLOBAL_TIME
-150,695969;17264514,000000;2025-12-10 16:50:37.468385 UTC
-153,113556;17265606,000000;2025-12-10 16:50:37.469477 UTC
+Example_All_Settings_Client - 2026-03-30_11-36-51_UTC
+Sent timestamps at: 2026-03-30 11:36:39.395;2026-03-30 11:36:44.001;2026-03-30 11:36:49.002
+Received timestamps at: 2026-03-30 11:36:39.689;2026-03-30 11:36:44.027;2026-03-30 11:36:49.029
+Local times of echo: 15198232.0;19537232.0;24537232.0
+### Voltage_V;Current_mA;Temperature_degC;Time_us;GLOBAL_TIME_UTC
+0.000000;0.000000;25.000000;15199079.000000;2026-03-30 11:36:39.568031
+0.002083;0.026180;25.000000;15199124.000000;2026-03-30 11:36:39.568076
 
 
 ### TCP-Packages
